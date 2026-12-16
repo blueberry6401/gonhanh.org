@@ -211,6 +211,11 @@ private class TextInjector {
     /// Semaphore to block keyboard callback until injection completes
     private let semaphore = DispatchSemaphore(value: 1)
 
+    /// True when the last injection wrote text directly via AX (Skydive chat bar).
+    /// Callers must then pass break keys through as the original event instead of posting
+    /// synthetic ones, which would land in the app behind the chat bar.
+    private(set) var lastInjectWasDirectAX = false
+
     private init() {}
 
     /// Post break key (Enter, punctuation) synthetically after text injection
@@ -225,6 +230,28 @@ private class TextInjector {
     func injectSync(bs: Int, text: String, method: InjectionMethod, delays: (UInt32, UInt32, UInt32), proxy: CGEventTapProxy) {
         semaphore.wait()
         defer { semaphore.signal() }
+
+        // Skydive chat bar open: synthetic key events can't reach it, write via AX instead
+        lastInjectWasDirectAX = false
+        if method != .passthrough, let input = SkydiveInput.shared.activeElement() {
+            SkydiveInput.shared.waitForPassedKey(in: input)
+            // Skydive may be busy re-rendering right after our previous write (AX read fails).
+            // Retry instead of falling back: synthetic events would land in the app behind the bar.
+            for attempt in 0 ..< 6 {
+                if attempt > 0 { usleep(8000) }
+                if injectViaAX(bs: bs, text: text, element: input) {
+                    SkydiveInput.shared.markCurrentKeyInjected()
+                    lastInjectWasDirectAX = true
+                    Log.info("AX: skydive bs=\(bs) text='\(text)' attempt=\(attempt)")
+                    return
+                }
+            }
+            Log.info("AX: skydive write failed after retries (dropped)")
+            SkydiveInput.shared.markCurrentKeyInjected()
+            lastInjectWasDirectAX = true
+            SkydiveInput.shared.invalidate()
+            return
+        }
 
         switch method {
         case .selection:
@@ -375,8 +402,11 @@ private class TextInjector {
             Log.info("AX: no focus")
             return false
         }
-        let axEl = ref as! AXUIElement
+        return injectViaAX(bs: bs, text: text, element: ref as! AXUIElement)
+    }
 
+    /// AX API injection into a specific text element (delete `bs` chars before cursor, insert `text`)
+    func injectViaAX(bs: Int, text: String, element axEl: AXUIElement) -> Bool {
         // Read current text value
         var valueRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &valueRef) == .success else {
@@ -1593,6 +1623,7 @@ private func keyboardCallback(
     }
 
     let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+    SkydiveInput.shared.noteKeyDown(event)
 
     // Log all keystrokes (only when debug enabled - no overhead otherwise)
     if Log.isEnabled {
@@ -1637,6 +1668,9 @@ private func keyboardCallback(
             if bs > 0 || !chars.isEmpty {
                 // Shortcut: consumed, don't post. Auto-restore: post Enter after replacement
                 if !keyConsumed {
+                    if TextInjector.shared.lastInjectWasDirectAX {
+                        return Unmanaged.passUnretained(event)
+                    }
                     TextInjector.shared.postBreakKey(keyCode: keyCode, shift: shift)
                 }
                 return nil
@@ -1773,7 +1807,7 @@ private func keyboardCallback(
         let isBreak = isBreakKey(keyCode, shift: shift) && keyCode != KeyCode.space && !keyConsumed
         if isBreak {
             // Auto-restore: post break key after replacement for correct ordering
-            if bs > 0, !chars.isEmpty {
+            if bs > 0, !chars.isEmpty, !TextInjector.shared.lastInjectWasDirectAX {
                 TextInjector.shared.postBreakKey(keyCode: keyCode, shift: shift)
             } else {
                 return Unmanaged.passUnretained(event)
@@ -2278,6 +2312,243 @@ private class FocusChangeObserver {
     }
 }
 
+// MARK: - Skydive Chat Bar
+
+/// OpenAI Skydive's chat bar is a non-activating floating panel that only accepts hardware key
+/// events: synthetic CGEvents fall through to the app behind it, and the system-wide AX focus stays
+/// on that app as well. While the bar is open we write text straight into its AXTextArea.
+///
+/// The bar can stay open while the user types in another app, so each injection first checks that
+/// Skydive's keyboard-capturing event tap is enabled (see isCapturingKeys).
+/// Event-driven: an AXObserver marks state dirty when Skydive windows appear/disappear, and the
+/// next injection rescans once. When Skydive isn't running or the bar is closed, cost is ~zero.
+final class SkydiveInput {
+    static let shared = SkydiveInput()
+    static let bundleId = "com.openai.sky.dive"
+
+    private let lock = NSLock()
+    private var pid: pid_t = 0 // guarded by lock
+    private var element: AXUIElement? // guarded by lock
+    private var dirty = false // guarded by lock
+
+    private var observer: AXObserver?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    private init() {}
+
+    /// Main thread
+    func start() {
+        guard workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == SkydiveInput.bundleId else { return }
+            self?.attach(app.processIdentifier)
+        })
+        workspaceObservers.append(nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == SkydiveInput.bundleId else { return }
+            self?.detach()
+        })
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleId).first {
+            attach(app.processIdentifier)
+        }
+    }
+
+    private func attach(_ newPid: pid_t) {
+        detach()
+        var obs: AXObserver?
+        let callback: AXObserverCallback = { _, element, notification, _ in
+            SkydiveInput.shared.handle(notification as String, element: element)
+        }
+        guard AXObserverCreate(newPid, callback, &obs) == .success, let obs else { return }
+        let appEl = AXUIElementCreateApplication(newPid)
+        for n in [kAXWindowCreatedNotification, kAXUIElementDestroyedNotification,
+                  kAXFocusedUIElementChangedNotification, kAXValueChangedNotification]
+        {
+            AXObserverAddNotification(obs, appEl, n as CFString, nil)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        observer = obs
+        lock.lock()
+        pid = newPid
+        element = nil
+        dirty = true
+        lock.unlock()
+        Log.info("skydive: observing pid=\(newPid)")
+    }
+
+    private func detach() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observer = nil
+        lock.lock()
+        pid = 0
+        element = nil
+        dirty = false
+        lock.unlock()
+    }
+
+    /// Main thread (AXObserver callback)
+    private func handle(_ notification: String, element el: AXUIElement) {
+        if notification == kAXValueChangedNotification as String {
+            // User typing in the chat bar: remember that text area directly
+            var roleRef: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+            guard (roleRef as? String) == "AXTextArea" else { return }
+            lock.lock()
+            element = el
+            dirty = false
+            lock.unlock()
+            return
+        }
+        lock.lock()
+        dirty = true
+        lock.unlock()
+        if notification == kAXWindowCreatedNotification as String {
+            // Chat bar (re)opened: previous word context belongs to another app
+            RustBridge.clearBuffer()
+        }
+    }
+
+    /// Text area of the chat bar while it is capturing the keyboard, or nil otherwise
+    /// (Skydive not running, bar closed, or bar open but the user is typing in another app).
+    /// Called from the event tap thread right before injecting.
+    func activeElement() -> AXUIElement? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pid != 0, isCapturingKeys(pid: pid) else { return nil }
+        if dirty {
+            dirty = false
+            element = findTextArea(pid: pid)
+            Log.info("skydive: chat bar \(element == nil ? "closed" : "open")")
+        }
+        return element
+    }
+
+    // MARK: Pending-key sync
+    //
+    // Keys GoNhanh passes through reach Skydive asynchronously. With fast typing (e.g. 'g' then
+    // 'e' 5ms apart) the AX value may not contain the previous key yet when we rewrite it, so the
+    // edit lands on the wrong characters ("tếngg"). Before writing, wait until the previous
+    // passed-through key shows up before the cursor.
+
+    private struct KeyNote {
+        var char: Character?
+        var passed = false
+        var time: CFAbsoluteTime = 0
+    }
+
+    private var prevKey = KeyNote() // guarded by lock
+    private var curKey = KeyNote() // guarded by lock
+
+    /// Event tap thread, every keyDown
+    func noteKeyDown(_ event: CGEvent) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pid != 0 else { return }
+        prevKey = curKey
+        curKey = KeyNote(char: event.keyboardCharacter(), passed: true, time: CFAbsoluteTimeGetCurrent())
+    }
+
+    /// The current key was replaced by an AX write (not passed through to Skydive)
+    func markCurrentKeyInjected() {
+        lock.lock()
+        curKey.passed = false
+        lock.unlock()
+    }
+
+    /// Event tap thread, right before an AX write into Skydive's text area
+    func waitForPassedKey(in el: AXUIElement) {
+        lock.lock()
+        let prev = prevKey
+        lock.unlock()
+        let now = CFAbsoluteTimeGetCurrent()
+        guard prev.passed, let ch = prev.char, now - prev.time < 0.5,
+              ch.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+        else { return }
+
+        let deadline = now + 0.08
+        repeat {
+            if Self.textBeforeCursor(el)?.last == ch { return }
+            usleep(2000)
+        } while CFAbsoluteTimeGetCurrent() < deadline
+        Log.info("skydive: passed key '\(ch)' not seen after 80ms")
+    }
+
+    private static func textBeforeCursor(_ el: AXUIElement) -> String? {
+        var valueRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valueRef) == .success,
+              let value = valueRef as? String else { return nil }
+        var rangeRef: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeRef, AXValueGetValue(rangeRef as! AXValue, .cfRange, &range)
+        else { return value }
+        let utf16 = value.utf16
+        let end = utf16.index(utf16.startIndex, offsetBy: min(max(range.location, 0), utf16.count))
+        return String(value[..<end])
+    }
+
+    private var tapBuffer = [CGEventTapInformation](repeating: CGEventTapInformation(), count: 256) // guarded by lock
+
+    /// The bar stays open while the user clicks into other apps, so "bar open" is not enough.
+    /// Skydive grabs typing with an active keyboard event tap at the annotated-session point that is
+    /// enabled only while the bar holds keyboard focus. Checking it costs ~20µs (CGGetEventTapList).
+    private func isCapturingKeys(pid: pid_t) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(UInt32(tapBuffer.count), &tapBuffer, &count) == .success else { return false }
+        let keyDownMask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        for i in 0 ..< Int(count) {
+            let tap = tapBuffer[i]
+            if tap.tappingProcess == pid,
+               tap.enabled,
+               tap.options == .defaultTap,
+               tap.tapPoint == .cgAnnotatedSessionEventTap,
+               tap.eventsOfInterest & keyDownMask != 0
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Drop a possibly stale element (write failed): rescan on next injection
+    func invalidate() {
+        lock.lock()
+        element = nil
+        dirty = true
+        lock.unlock()
+    }
+
+    private func findTextArea(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else { return nil }
+        for w in windows {
+            if let found = findTextArea(in: w, depth: 0) { return found }
+        }
+        return nil
+    }
+
+    private func findTextArea(in el: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth < 15 else { return nil }
+        var roleRef: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+        if (roleRef as? String) == "AXTextArea" { return el }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else { return nil }
+        for c in children {
+            if let found = findTextArea(in: c, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+}
+
 // MARK: - Per-App Mode Manager
 
 class PerAppModeManager {
@@ -2311,6 +2582,9 @@ class PerAppModeManager {
 
         // Start event-driven detection for special panel apps (Spotlight, Raycast)
         FocusChangeObserver.shared.start()
+
+        // Track OpenAI Skydive's floating chat bar (needs AX injection, see SkydiveInput)
+        SkydiveInput.shared.start()
 
         // Handle initial app state if per-app mode is enabled
         guard AppState.shared.perAppModeEnabled,
