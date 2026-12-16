@@ -222,8 +222,17 @@ if [ -d "GoNhanh.xcodeproj" ]; then
             build/Release/GoNhanh.app
         echo "Signed with Developer ID: $APPLE_SIGNING_IDENTITY"
     else
-        # Use Developer ID cert if available, fallback to ad-hoc
-        DEV_CERT=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        # Use Developer ID cert if available, then Apple Development, fallback to ad-hoc.
+        # A real certificate keeps the designated requirement stable across builds, so the
+        # Accessibility permission survives rebuilds (ad-hoc changes it every build).
+        # Override with GONHANH_SIGN_IDENTITY="<certificate name>".
+        DEV_CERT="${GONHANH_SIGN_IDENTITY:-}"
+        if [ -z "$DEV_CERT" ]; then
+            DEV_CERT=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        fi
+        if [ -z "$DEV_CERT" ]; then
+            DEV_CERT=$(security find-identity -v -p codesigning | grep "Apple Development" | grep -v "Created via API" | head -1 | sed 's/.*"\(.*\)".*/\1/' || echo "")
+        fi
         if [ -n "$DEV_CERT" ]; then
             codesign --force --deep --sign "$DEV_CERT" \
                 --entitlements GoNhanh.entitlements \
@@ -247,14 +256,17 @@ if [ -d "GoNhanh.xcodeproj" ]; then
     TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
     NEW_CSREQ=$(codesign -d -r- build/Release/GoNhanh.app 2>&1 | awk -F ' => ' '/designated/{print $2}' | csreq -r- -b /dev/stdout | xxd -p | tr -d '\n' | tr '[:lower:]' '[:upper:]')
     OLD_CSREQ=$(sqlite3 "$TCC_DB" "SELECT hex(csreq) FROM access WHERE service='kTCCServiceAccessibility' AND client='$BUNDLE_ID'" 2>/dev/null || echo "")
-    if [ "$NEW_CSREQ" != "$OLD_CSREQ" ]; then
+    if ! sqlite3 "$TCC_DB" "SELECT 1" >/dev/null 2>&1; then
+        # TCC.db unreadable (terminal lacks Full Disk Access): can't compare or update.
+        # With a real signing certificate the permission persists across builds anyway.
+        echo "⚠️  Can't read TCC database (needs Full Disk Access) - skipping Accessibility update"
+    elif [ "$NEW_CSREQ" != "$OLD_CSREQ" ]; then
         echo "Updating Accessibility permission..."
         sudo sqlite3 "$TCC_DB" "
             DELETE FROM access WHERE service='kTCCServiceAccessibility' AND client='$BUNDLE_ID';
             INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, indirect_object_identifier_type, indirect_object_identifier, flags, last_modified)
             VALUES ('kTCCServiceAccessibility', '$BUNDLE_ID', 0, 2, 4, 1, X'$NEW_CSREQ', 0, 'UNUSED', 0, CAST(strftime('%s','now') AS INTEGER));
-        "
-        echo "✅ Accessibility granted"
+        " && echo "✅ Accessibility granted" || echo "⚠️  Could not update TCC database - re-grant Accessibility in System Settings if needed"
     else
         echo "✅ Accessibility: already granted"
     fi
@@ -301,7 +313,7 @@ if [ -d "GoNhanh.xcodeproj" ]; then
             echo "Status: Notarized and stapled"
         fi
     else
-        echo "Status: Ad-hoc signed (development only)"
+        echo "Status: ${DEV_CERT:-Ad-hoc} signed (development only)"
         echo ""
         echo "For distribution, run:"
         echo "  ./build-macos.sh --sign       # Developer ID signing"
