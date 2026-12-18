@@ -1622,6 +1622,13 @@ private func keyboardCallback(
         return Unmanaged.passUnretained(event)
     }
 
+    // Keys typed by an AI agent (Skydive, Codex Computer Use): pass through literally.
+    // Clear the buffer so the agent's text never merges with the user's next word.
+    if AgentKeySource.isAgentInjected(event) {
+        RustBridge.clearBuffer()
+        return Unmanaged.passUnretained(event)
+    }
+
     let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
     SkydiveInput.shared.noteKeyDown(event)
 
@@ -2312,6 +2319,59 @@ private class FocusChangeObserver {
     }
 }
 
+// MARK: - Agent-Injected Keys
+
+/// AI agents that drive the Mac (OpenAI Skydive, Codex Computer Use) type by posting synthetic key
+/// events in fast bursts (~0.3ms apart). Running those through the engine is wrong twice over: the
+/// agent wants its text literally ("google" must not become "gôogle"), and our backspace+text
+/// replacement races with the agent's next keys, garbling URLs typed into Chrome's address bar.
+/// Such events carry the poster's PID (hardware events carry 0), so pass them through untouched.
+enum AgentKeySource {
+    private static let bundlePrefixes = ["com.openai."]
+    private static let lock = NSLock()
+    private static var cache: [pid_t: Bool] = [:] // guarded by lock
+
+    /// Event tap thread. Fast path for hardware events (pid 0) and our own process.
+    static func isAgentInjected(_ event: CGEvent) -> Bool {
+        let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID))
+        guard pid > 0, pid != getpid() else { return false }
+        lock.lock()
+        if let cached = cache[pid] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let bundleId = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? bundleIdFromPath(pid) ?? ""
+        let isAgent = bundlePrefixes.contains { bundleId.hasPrefix($0) }
+        lock.lock()
+        if cache.count > 64 { cache.removeAll() } // PIDs get reused; keep the cache small
+        cache[pid] = isAgent
+        lock.unlock()
+        Log.info("synthetic key source: pid=\(pid) bundle=\(bundleId.isEmpty ? "?" : bundleId) agent=\(isAgent)")
+        return isAgent
+    }
+
+    /// Helpers that LaunchServices doesn't list (e.g. SkyComputerUseService): read the bundle that
+    /// contains the executable.
+    private static func bundleIdFromPath(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        var url = URL(fileURLWithPath: String(cString: buf))
+        while url.pathComponents.count > 1 {
+            url.deleteLastPathComponent()
+            if url.pathExtension == "app" { return Bundle(url: url)?.bundleIdentifier }
+        }
+        return nil
+    }
+
+    /// Main thread: drop a terminated app's entry so a reused PID is looked up again.
+    static func forget(pid: pid_t) {
+        lock.lock()
+        cache.removeValue(forKey: pid)
+        lock.unlock()
+    }
+}
+
 // MARK: - Skydive Chat Bar
 
 /// OpenAI Skydive's chat bar is a non-activating floating panel that only accepts hardware key
@@ -2346,8 +2406,9 @@ final class SkydiveInput {
             self?.attach(app.processIdentifier)
         })
         workspaceObservers.append(nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier == SkydiveInput.bundleId else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            AgentKeySource.forget(pid: app.processIdentifier)
+            guard app.bundleIdentifier == SkydiveInput.bundleId else { return }
             self?.detach()
         })
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleId).first {
