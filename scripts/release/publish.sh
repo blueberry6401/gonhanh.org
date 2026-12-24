@@ -79,11 +79,14 @@ gh release create "$VERSION" "$DMG" --repo "$REPO" --target "$SHA" \
     --title "$VERSION" --notes "${NOTES:-- Build lại}" --latest
 git fetch -q "$REMOTE" "refs/tags/$VERSION:refs/tags/$VERSION"
 
-# The app checks for updates at launch, so restart it to offer the new version right away,
-# once GitHub's public API lists the release
-for _ in $(seq 1 30); do
-    curl -fsS "https://api.github.com/repos/$REPO/releases/latest" | grep -q "\"$VERSION\"" && break
-    sleep 3
+# The app checks for updates at launch, so restart it to offer the new version right away.
+# GitHub serves the public list from a ~60s cache: wait until the exact request the app makes shows
+# the release. 10s apart, as anonymous calls are limited to 60 an hour.
+echo "→ Waiting for GitHub to list the release"
+for _ in $(seq 1 12); do
+    LIST=$(curl -fsS -H 'Accept: application/vnd.github.v3+json' "https://api.github.com/repos/$REPO/releases" || true)
+    [[ "$LIST" == *"\"$VERSION\""* ]] && break
+    sleep 10
 done
 if [ -d "$INSTALLED" ]; then
     killall "$APP_NAME" 2>/dev/null || true
