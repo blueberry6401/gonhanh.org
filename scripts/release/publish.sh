@@ -14,6 +14,8 @@ APP="platforms/macos/build/Release/$APP_NAME.app"
 PRODUCT="platforms/macos/build/DerivedData/Build/Products/Release/$APP_NAME.app"
 DMG="platforms/macos/build/$APP_NAME.dmg"
 INSTALLED="/Applications/$APP_NAME.app"
+# The app refuses updates that don't match this. Keep in sync with UpdateManager.signingRequirement.
+REQUIREMENT='anchor apple generic and identifier "org.gonhanh.GoNhanh" and certificate leaf[subject.OU] = "H4JK8K8Y6S"'
 
 fail() { echo "❌ $*" >&2; exit 1; }
 
@@ -54,7 +56,13 @@ wait "$TESTS" || { cat "$WORK/test.log"; fail "Tests failed"; }
 
 BUILT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [ "$BUILT" = "$VERSION" ] || fail "Built app says $BUILT, expected $VERSION"
-codesign --verify --deep --strict "$APP"
+
+# macos.sh signs for development (debuggable). Re-sign with the same certificate for release.
+IDENTITY=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)
+[ -n "$IDENTITY" ] || fail "App is ad-hoc signed: no signing certificate found"
+codesign --force --deep --sign "$IDENTITY" --options runtime --timestamp \
+    --entitlements platforms/macos/GoNhanh.entitlements.production "$APP"
+codesign --verify --deep --strict -R="$REQUIREMENT" "$APP" || fail "App would be refused as an update"
 
 echo "→ Packaging"
 STAGING="$WORK/dmg"
@@ -71,7 +79,12 @@ gh release create "$VERSION" "$DMG" --repo "$REPO" --target "$SHA" \
     --title "$VERSION" --notes "${NOTES:-- Build lại}" --latest
 git fetch -q "$REMOTE" "refs/tags/$VERSION:refs/tags/$VERSION"
 
-# The app checks for updates at launch, so restart it to offer the new version right away
+# The app checks for updates at launch, so restart it to offer the new version right away,
+# once GitHub's public API lists the release
+for _ in $(seq 1 30); do
+    curl -fsS "https://api.github.com/repos/$REPO/releases/latest" | grep -q "\"$VERSION\"" && break
+    sleep 3
+done
 if [ -d "$INSTALLED" ]; then
     killall "$APP_NAME" 2>/dev/null || true
     sleep 1

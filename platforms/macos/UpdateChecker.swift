@@ -36,18 +36,18 @@ class UpdateChecker {
 
     private init() {}
 
-    /// Check for updates asynchronously
-    func checkForUpdates(completion: @escaping (UpdateCheckResult) -> Void) {
-        guard let url = URL(string: Self.releasesURL) else {
-            completion(.error("Invalid API URL"))
-            return
-        }
-
-        var request = URLRequest(url: url)
+    static func releasesRequest() -> URLRequest {
+        var request = URLRequest(url: URL(string: releasesURL)!)
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 10
+        // GitHub marks the list cacheable for 60s, which would hide a release published moments ago
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        return request
+    }
 
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+    /// Check for updates asynchronously
+    func checkForUpdates(completion: @escaping (UpdateCheckResult) -> Void) {
+        let task = URLSession.shared.dataTask(with: Self.releasesRequest()) { [weak self] data, response, error in
             if let error {
                 DispatchQueue.main.async {
                     completion(.error("Network error: \(error.localizedDescription)"))

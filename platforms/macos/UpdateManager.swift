@@ -139,6 +139,37 @@ class UpdateManager: NSObject, ObservableObject {
         downloadTask?.resume()
     }
 
+    /// Only install updates signed by the fork's Apple team. Keep in sync with scripts/release/publish.sh.
+    private static let signingRequirement =
+        #"anchor apple generic and identifier "org.gonhanh.GoNhanh" and certificate leaf[subject.OU] = "H4JK8K8Y6S""#
+
+    /// Shell script: wait for the app to quit → mount DMG silently → copy and verify app → swap → relaunch.
+    /// Any failure leaves the installed app in place and reopens it.
+    static func installScript(dmgPath: String, appPath: String, waitForPID pid: Int32) -> String {
+        """
+        #!/bin/bash
+        DMG="\(dmgPath)"
+        DEST="\(appPath)"
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+        MOUNT=$(hdiutil attach "$DMG" -nobrowse -noverify -noautoopen 2>/dev/null | grep '/Volumes/' | awk -F'\t' '{print $NF}')
+        if [ -z "$MOUNT" ]; then open "$DEST"; exit 1; fi
+        APP="$MOUNT/GoNhanh.app"
+        if [ ! -d "$APP" ]; then hdiutil detach "$MOUNT" -quiet; open "$DEST"; exit 1; fi
+        NEW="$DEST.new"
+        rm -rf "$NEW"
+        cp -R "$APP" "$NEW"
+        hdiutil detach "$MOUNT" -quiet
+        if codesign --verify --deep --strict -R='\(signingRequirement)' "$NEW"; then
+            rm -rf "$DEST"
+            mv "$NEW" "$DEST"
+        else
+            rm -rf "$NEW"
+        fi
+        rm -f "$DMG"
+        open "$DEST"
+        """
+    }
+
     /// Mount DMG, copy .app to /Applications, relaunch
     func restartToUpdate() {
         guard case let .readyToInstall(dmgPath) = state else { return }
@@ -150,30 +181,11 @@ class UpdateManager: NSObject, ObservableObject {
             return
         }
 
-        let appName = "GoNhanh"
-        let appBundlePath = Bundle.main.bundlePath
-        let pid = ProcessInfo.processInfo.processIdentifier
-
-        // Shell script: mount DMG silently → copy app → unmount → relaunch
-        let script = """
-        #!/bin/bash
-        DMG="\(dmgPath.path)"
-        DEST="\(appBundlePath)"
-        # Wait for app to quit
-        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
-        MOUNT=$(hdiutil attach "$DMG" -nobrowse -noverify -noautoopen 2>/dev/null | grep '/Volumes/' | awk -F'\t' '{print $NF}')
-        if [ -z "$MOUNT" ]; then open "$DEST"; exit 1; fi
-        APP="$MOUNT/\(appName).app"
-        if [ ! -d "$APP" ]; then hdiutil detach "$MOUNT" -quiet; open "$DEST"; exit 1; fi
-        # Copy new app
-        rm -rf "$DEST"
-        cp -R "$APP" "$DEST"
-        # Unmount & cleanup
-        hdiutil detach "$MOUNT" -quiet
-        rm -f "$DMG"
-        # Relaunch
-        open "$DEST"
-        """
+        let script = Self.installScript(
+            dmgPath: dmgPath.path,
+            appPath: Bundle.main.bundlePath,
+            waitForPID: ProcessInfo.processInfo.processIdentifier
+        )
 
         let tmpScript = FileManager.default.temporaryDirectory.appendingPathComponent("gonhanh-update.sh")
         try? script.write(to: tmpScript, atomically: true, encoding: .utf8)
