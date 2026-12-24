@@ -42,21 +42,23 @@ VERSION=$(next_version)
 SHA=$(git rev-parse HEAD)
 echo "🚀 Publishing $VERSION"
 
-echo "→ Testing"
-(cd core && cargo test --quiet)
-
-echo "→ Building"
+echo "→ Testing and building"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+(cd core && cargo test --quiet) >"$WORK/test.log" 2>&1 &
+TESTS=$!
 rm -rf "$APP" "$PRODUCT" # never package a stale app if xcodebuild fails
 ./scripts/build/core.sh
 GONHANH_KEEP_RUNNING=1 ./scripts/build/macos.sh --version "$VERSION"
+wait "$TESTS" || { cat "$WORK/test.log"; fail "Tests failed"; }
 
 BUILT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [ "$BUILT" = "$VERSION" ] || fail "Built app says $BUILT, expected $VERSION"
 codesign --verify --deep --strict "$APP"
 
 echo "→ Packaging"
-STAGING=$(mktemp -d)
-trap 'rm -rf "$STAGING"' EXIT
+STAGING="$WORK/dmg"
+mkdir "$STAGING"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -quiet -ov -srcfolder "$STAGING" -volname "$APP_NAME" -format UDZO "$DMG"
