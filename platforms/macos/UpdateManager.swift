@@ -38,13 +38,31 @@ class UpdateManager: NSObject, ObservableObject {
     override private init() {
         super.init()
         // Restore pending update from previous session
-        if let path = UserDefaults.standard.string(forKey: dmgKey),
-           FileManager.default.fileExists(atPath: path)
-        {
+        if let path = UserDefaults.standard.string(forKey: dmgKey) {
             let version = UserDefaults.standard.string(forKey: versionKey) ?? "?"
-            state = .readyToInstall(dmgPath: URL(fileURLWithPath: path))
-            pendingVersion = version
+            if Self.canInstall(version: version, dmgPath: path, over: AppMetadata.version) {
+                state = .readyToInstall(dmgPath: URL(fileURLWithPath: path))
+                pendingVersion = version
+            } else {
+                // Left over from before the app was updated another way (e.g. a local build)
+                discardPendingUpdate(dmgPath: path)
+            }
         }
+    }
+
+    /// A downloaded update is only worth installing if it is still on disk and newer than what is running.
+    static func canInstall(version: String, dmgPath: String, over current: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: dmgPath) else { return false }
+        return current.withCString { currentPtr in
+            version.withCString { version_has_update(currentPtr, $0) }
+        } == 1
+    }
+
+    private func discardPendingUpdate(dmgPath: String) {
+        UserDefaults.standard.removeObject(forKey: dmgKey)
+        UserDefaults.standard.removeObject(forKey: versionKey)
+        try? FileManager.default.removeItem(atPath: dmgPath)
+        pendingVersion = ""
     }
 
     /// Version string of the pending update
@@ -90,14 +108,8 @@ class UpdateManager: NSObject, ObservableObject {
 
     /// User manually checks (only shows window if update available)
     func checkForUpdatesManually() {
-        if case let .readyToInstall(dmgPath) = state {
-            // Verify DMG still exists before restart
-            if FileManager.default.fileExists(atPath: dmgPath.path) {
-                restartToUpdate()
-            } else {
-                // DMG deleted — re-check
-                state = .idle
-            }
+        if isReadyToInstall {
+            restartToUpdate()
             return
         }
         // Prevent concurrent checks
@@ -130,6 +142,13 @@ class UpdateManager: NSObject, ObservableObject {
     /// Mount DMG, copy .app to /Applications, relaunch
     func restartToUpdate() {
         guard case let .readyToInstall(dmgPath) = state else { return }
+        guard Self.canInstall(version: pendingVersion, dmgPath: dmgPath.path, over: AppMetadata.version) else {
+            // DMG deleted or outdated: quitting now would close the app without updating it
+            discardPendingUpdate(dmgPath: dmgPath.path)
+            state = .idle
+            checkForUpdatesManually()
+            return
+        }
 
         let appName = "GoNhanh"
         let appBundlePath = Bundle.main.bundlePath
@@ -139,14 +158,14 @@ class UpdateManager: NSObject, ObservableObject {
         let script = """
         #!/bin/bash
         DMG="\(dmgPath.path)"
-        MOUNT=$(hdiutil attach "$DMG" -nobrowse -noverify -noautoopen 2>/dev/null | grep '/Volumes/' | awk -F'\t' '{print $NF}')
-        if [ -z "$MOUNT" ]; then exit 1; fi
-        APP="$MOUNT/\(appName).app"
-        if [ ! -d "$APP" ]; then hdiutil detach "$MOUNT" -quiet; exit 1; fi
+        DEST="\(appBundlePath)"
         # Wait for app to quit
         while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+        MOUNT=$(hdiutil attach "$DMG" -nobrowse -noverify -noautoopen 2>/dev/null | grep '/Volumes/' | awk -F'\t' '{print $NF}')
+        if [ -z "$MOUNT" ]; then open "$DEST"; exit 1; fi
+        APP="$MOUNT/\(appName).app"
+        if [ ! -d "$APP" ]; then hdiutil detach "$MOUNT" -quiet; open "$DEST"; exit 1; fi
         # Copy new app
-        DEST="\(appBundlePath)"
         rm -rf "$DEST"
         cp -R "$APP" "$DEST"
         # Unmount & cleanup

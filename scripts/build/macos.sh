@@ -117,8 +117,8 @@ if [ "$CLEAN_INSTALL" = true ]; then
     echo ""
 fi
 
-# Always kill running GoNhanh before build (even without --clean)
-if pgrep -x "GoNhanh" > /dev/null 2>&1; then
+# Always kill running GoNhanh before build (even without --clean), unless asked to keep it
+if [ -z "${GONHANH_KEEP_RUNNING:-}" ] && pgrep -x "GoNhanh" > /dev/null 2>&1; then
     echo "Stopping running GoNhanh..."
     pkill -x "GoNhanh" 2>/dev/null || true
     sleep 0.5
@@ -139,6 +139,9 @@ else
     # Use latest stable tag for local builds; CI sets its own version
     GIT_TAG=$(git tag --sort=-v:refname | grep -v '-' | head -1 2>/dev/null || echo "v0.0.0")
     VERSION=${GIT_TAG#v}  # Remove 'v' prefix
+    # Use the latest fork release of it (e.g. 1.0.165.2), so the app doesn't "update" to an older build
+    FORK_TAG=$(git tag --list "$VERSION.*" --sort=-v:refname | grep -v '-' | head -1 || true)
+    VERSION=${FORK_TAG:-$VERSION}
     echo "Version (git tag): $VERSION"
 fi
 

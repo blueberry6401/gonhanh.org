@@ -9,11 +9,14 @@ pub struct Version {
     pub major: u32,
     pub minor: u32,
     pub patch: u32,
+    /// Fork revision on top of an upstream release: 1.0.165.2 is the 2nd fork build of 1.0.165.
+    /// 0 for plain three-part versions.
+    pub revision: u32,
     pub pre: Option<String>,
 }
 
 impl Version {
-    /// Parse a version string like "1.2.3", "v1.2.3", or "1.2.3-pre.100"
+    /// Parse a version string like "1.2.3", "v1.2.3", "1.2.3.4", or "1.2.3-pre.100"
     pub fn parse(s: &str) -> Option<Version> {
         let s = s.trim().strip_prefix('v').unwrap_or(s);
 
@@ -31,11 +34,13 @@ impl Version {
         let major = parts[0].parse().ok()?;
         let minor = parts[1].parse().ok()?;
         let patch = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+        let revision = parts.get(3).and_then(|p| p.parse().ok()).unwrap_or(0);
 
         Some(Version {
             major,
             minor,
             patch,
+            revision,
             pre,
         })
     }
@@ -52,6 +57,13 @@ impl Version {
         }
         if self.patch != other.patch {
             return if self.patch < other.patch { -1 } else { 1 };
+        }
+        if self.revision != other.revision {
+            return if self.revision < other.revision {
+                -1
+            } else {
+                1
+            };
         }
         // Semver: pre-release < release when major.minor.patch equal
         match (&self.pre, &other.pre) {
@@ -71,6 +83,9 @@ impl Version {
 impl std::fmt::Display for Version {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if self.revision > 0 {
+            write!(f, ".{}", self.revision)?;
+        }
         if let Some(pre) = &self.pre {
             write!(f, "-{}", pre)?;
         }
@@ -212,6 +227,38 @@ mod tests {
 
         let same = Version::parse("1.0.9").unwrap();
         assert!(!current.has_update(&same));
+    }
+
+    #[test]
+    fn test_fork_revision_is_newer_than_its_upstream_base() {
+        let upstream = Version::parse("1.0.165").unwrap();
+        let fork = Version::parse("1.0.165.1").unwrap();
+        assert!(upstream.has_update(&fork));
+        assert!(!fork.has_update(&upstream));
+    }
+
+    #[test]
+    fn test_fork_revisions_compare_numerically() {
+        let r9 = Version::parse("1.0.165.9").unwrap();
+        let r10 = Version::parse("1.0.165.10").unwrap();
+        assert!(r9.has_update(&r10));
+        assert!(!r10.has_update(&r9));
+    }
+
+    #[test]
+    fn test_next_upstream_base_beats_any_fork_revision() {
+        let fork = Version::parse("1.0.165.99").unwrap();
+        let next = Version::parse("1.0.166.1").unwrap();
+        assert!(fork.has_update(&next));
+    }
+
+    #[test]
+    fn test_fork_revision_display_round_trips() {
+        assert_eq!(
+            Version::parse("1.0.165.2").unwrap().to_string(),
+            "1.0.165.2"
+        );
+        assert_eq!(Version::parse("1.0.165").unwrap().to_string(), "1.0.165");
     }
 
     #[test]

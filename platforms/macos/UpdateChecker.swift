@@ -31,13 +31,14 @@ class UpdateChecker {
     static let shared = UpdateChecker()
 
     /// Use /releases instead of /releases/latest to get highest version, not most recent publish
-    private let githubAPIURL = "https://api.github.com/repos/khaphanspace/gonhanh.org/releases"
+    /// Releases come from the fork: an upstream build would overwrite the fork's own fixes.
+    static let releasesURL = "https://api.github.com/repos/blueberry6401/gonhanh.org/releases"
 
     private init() {}
 
     /// Check for updates asynchronously
     func checkForUpdates(completion: @escaping (UpdateCheckResult) -> Void) {
-        guard let url = URL(string: githubAPIURL) else {
+        guard let url = URL(string: Self.releasesURL) else {
             completion(.error("Invalid API URL"))
             return
         }

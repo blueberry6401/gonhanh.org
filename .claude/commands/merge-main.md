@@ -1,6 +1,6 @@
 # Merge origin/main into current branch
 
-Fetch và merge code mới nhất từ origin/main vào nhánh hiện tại, tự động resolve conflicts nếu có. Nếu nhánh hiện tại là `main` (track `fork/main`), sẽ push update lên fork sau khi merge thành công.
+Fetch và merge code mới nhất từ origin/main vào nhánh hiện tại, tự động resolve conflicts nếu có. Nếu nhánh hiện tại là `main` (track `fork/main`), sẽ phát hành bản mới lên fork sau khi merge thành công.
 
 ## Steps
 
@@ -22,60 +22,24 @@ Fetch và merge code mới nhất từ origin/main vào nhánh hiện tại, t�
    grep -r "<<<<<<" --include="*.rs" --include="*.swift" . || echo "No conflict markers"
    ```
 
-4. **Commit merge (PHẢI commit trước khi build để `git describe` lấy đúng version):**
+4. **Commit merge (PHẢI commit trước khi publish để `git describe` lấy đúng version):**
    ```bash
    git add -A && git commit -m "Merge origin/main into $(git branch --show-current)"
    ```
 
-5. **Push lên fork nếu đang ở nhánh `main` (track `fork/main`):**
+5. **Phát hành bản mới lên fork (chỉ khi đang ở nhánh `main`):**
    ```bash
-   if [ "$(git branch --show-current)" = "main" ]; then
-     git push fork main
-   fi
+   make publish
    ```
-   - Chỉ push khi current branch là `main` và upstream là `fork/main`
-   - Dùng push thường (không cần force) vì chỉ fast-forward từ origin/main
-
-6. **Build Rust core:**
-   ```bash
-   cd core && cargo test && cd ..
-   ./scripts/build/core.sh
-   ```
-
-7. **Build macOS app với xcodebuild:**
-   ```bash
-   xcodebuild -project platforms/macos/GoNhanh.xcodeproj \
-     -scheme GoNhanh -configuration Release \
-     -destination 'platform=macOS,arch=arm64' \
-     -derivedDataPath "platforms/macos/build/DerivedData" \
-     MARKETING_VERSION="$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-pre*' | sed 's/^v//')" \
-     CURRENT_PROJECT_VERSION="$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-pre*' | sed 's/^v//')" \
-     build
-   ```
-
-8. **Sign và copy vào build/Release:**
-   ```bash
-   mkdir -p platforms/macos/build/Release
-   cp -R platforms/macos/build/DerivedData/Build/Products/Release/GoNhanh.app platforms/macos/build/Release/
-   codesign --force --deep --sign - --entitlements platforms/macos/GoNhanh.entitlements platforms/macos/build/Release/GoNhanh.app
-   ```
-
-9. **Kill app cũ, copy vào /Applications, mở app mới:**
-   - Phải kill app cũ trước, chờ process tắt hẳn, rồi mới copy và mở app mới
-   ```bash
-   killall GoNhanh 2>/dev/null; sleep 1
-   ```
-   ```bash
-   cp -R platforms/macos/build/Release/GoNhanh.app /Applications/
-   ```
-   ```bash
-   open /Applications/GoNhanh.app
-   ```
+   - Lệnh này tự chạy test, build, push `main` lên `fork`, tạo release trên `blueberry6401/gonhanh.org`, rồi mở lại app
+   - Version là `<version upstream>.<n>`, ví dụ `1.0.166.1`; tag không có tiền tố `v` để không kích hoạt workflow release của upstream
+   - App tự tải bản mới; bấm "Khởi động lại" trong app để cài
+   - Chỉ push lên `fork`, không bao giờ push lên `origin`
 
 ## Notes
 
 - Khi resolve conflicts, ưu tiên giữ cả 2 features nếu chúng không mâu thuẫn
+- Giữ `UpdateChecker.releasesURL` trỏ về fork: nếu trỏ về upstream, bản upstream sẽ ghi đè các bản sửa riêng
 - Nếu tests fail sau merge, đó có thể là issues đã có sẵn, không phải do merge
-- Commit merge TRƯỚC khi build để `git describe --tags` lấy đúng version từ origin/main
+- Commit merge TRƯỚC khi publish để lấy đúng version từ origin/main
 - Nếu xcodebuild lỗi plugin, chạy `xcodebuild -runFirstLaunch` trước
-- Nếu `clean` bị permission denied, bỏ `clean` chỉ chạy `build`

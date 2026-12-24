@@ -42,6 +42,7 @@ help:
 	@echo "  dmg         Create DMG installer"
 	@echo ""
 	@echo "\033[1;32mRelease:\033[0m"
+	@echo "  publish       Test + build + release on the fork (the app updates from it)"
 	@echo "  release       Patch  $(TAG) → v$(NEXT_PATCH)"
 	@echo "  release-minor Minor  $(TAG) → v$(NEXT_MINOR)"
 	@echo "  release-major Major  $(TAG) → v$(NEXT_MAJOR)"
@@ -137,7 +138,10 @@ dmg: build ## Create DMG installer
 # Release (auto-versioning from git tags)
 # ============================================================================
 
-.PHONY: release release-minor release-major pre-release
+.PHONY: publish release release-minor release-major pre-release
+
+publish: ## Release the fork: next <upstream version>.<n>
+	@./scripts/release/publish.sh
 
 release: ## Patch release (1.0.9 → 1.0.10)
 	@git pull --rebase origin main --tags
