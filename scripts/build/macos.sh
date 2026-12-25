@@ -259,7 +259,9 @@ if [ -d "GoNhanh.xcodeproj" ]; then
     TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
     NEW_CSREQ=$(codesign -d -r- build/Release/GoNhanh.app 2>&1 | awk -F ' => ' '/designated/{print $2}' | csreq -r- -b /dev/stdout | xxd -p | tr -d '\n' | tr '[:lower:]' '[:upper:]')
     OLD_CSREQ=$(sqlite3 "$TCC_DB" "SELECT hex(csreq) FROM access WHERE service='kTCCServiceAccessibility' AND client='$BUNDLE_ID'" 2>/dev/null || echo "")
-    if ! sqlite3 "$TCC_DB" "SELECT 1" >/dev/null 2>&1; then
+    if [ -n "${GONHANH_KEEP_RUNNING:-}" ]; then
+        echo "Skipping Accessibility update: the installed app isn't replaced"
+    elif ! sqlite3 "$TCC_DB" "SELECT 1" >/dev/null 2>&1; then
         # TCC.db unreadable (terminal lacks Full Disk Access): can't compare or update.
         # With a real signing certificate the permission persists across builds anyway.
         echo "⚠️  Can't read TCC database (needs Full Disk Access) - skipping Accessibility update"

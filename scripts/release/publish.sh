@@ -3,6 +3,11 @@
 #
 # Versions are <upstream version>.<n>: 1.0.165.1, 1.0.165.2, then 1.0.166.1 after merging v1.0.166.
 # Tags have no "v" prefix on purpose: "v*" tags are upstream's and trigger the CI release workflow.
+#
+# Needs in the login keychain, once per Mac:
+#   - a "Developer ID Application" certificate of $TEAM with its private key
+#   - an App Store Connect API key for notarization, saved with:
+#     xcrun notarytool store-credentials gonhanh-notary --key <.p8> --key-id <id> --issuer <id>
 set -euo pipefail
 
 REPO="blueberry6401/gonhanh.org"
@@ -15,9 +20,23 @@ PRODUCT="platforms/macos/build/DerivedData/Build/Products/Release/$APP_NAME.app"
 DMG="platforms/macos/build/$APP_NAME.dmg"
 INSTALLED="/Applications/$APP_NAME.app"
 # The app refuses updates that don't match this. Keep in sync with UpdateManager.signingRequirement.
-REQUIREMENT='anchor apple generic and identifier "org.gonhanh.GoNhanh" and certificate leaf[subject.OU] = "H4JK8K8Y6S"'
+TEAM="H4JK8K8Y6S"
+REQUIREMENT="anchor apple generic and identifier \"org.gonhanh.GoNhanh\" and certificate leaf[subject.OU] = \"$TEAM\""
+NOTARY_PROFILE="gonhanh-notary"
 
 fail() { echo "❌ $*" >&2; exit 1; }
+
+# Apple's malware scan. Without it Gatekeeper blocks the app on every Mac that downloads it.
+notarize() {
+    local out id
+    out=$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --timeout 30m 2>&1) || true
+    if [[ "$out" != *"status: Accepted"* ]]; then
+        echo "$out" >&2
+        id=$(sed -n 's/^ *id: //p' <<<"$out" | head -1)
+        [ -z "$id" ] || xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2 || true
+        fail "Apple did not notarize $1"
+    fi
+}
 
 next_version() {
     local base last
@@ -37,6 +56,10 @@ fi
 [ "$(git branch --show-current)" = "main" ] || fail "Only publish from main"
 git diff --quiet HEAD || fail "Uncommitted changes: commit them first"
 gh auth status >/dev/null 2>&1 || fail "gh is not logged in"
+IDENTITY=$(security find-identity -v -p codesigning | sed -n "s/.*\"\(Developer ID Application: .*($TEAM)\)\"/\1/p" | head -1)
+[ -n "$IDENTITY" ] || fail "No Developer ID Application certificate of team $TEAM in the keychain"
+xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 ||
+    fail "Can't reach Apple's notary service with the keychain profile $NOTARY_PROFILE"
 git fetch -q "$REMOTE" main
 git merge-base --is-ancestor "$REMOTE/main" HEAD || fail "$REMOTE/main has commits you don't have: merge them first"
 
@@ -51,18 +74,21 @@ trap 'rm -rf "$WORK"' EXIT
 TESTS=$!
 rm -rf "$APP" "$PRODUCT" # never package a stale app if xcodebuild fails
 ./scripts/build/core.sh
-GONHANH_KEEP_RUNNING=1 ./scripts/build/macos.sh --version "$VERSION"
+GONHANH_KEEP_RUNNING=1 GONHANH_SIGN_IDENTITY="$IDENTITY" ./scripts/build/macos.sh --version "$VERSION"
 wait "$TESTS" || { cat "$WORK/test.log"; fail "Tests failed"; }
 
 BUILT=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [ "$BUILT" = "$VERSION" ] || fail "Built app says $BUILT, expected $VERSION"
 
-# macos.sh signs for development (debuggable). Re-sign with the same certificate for release.
-IDENTITY=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)
-[ -n "$IDENTITY" ] || fail "App is ad-hoc signed: no signing certificate found"
+# macos.sh signs for development (debuggable). Re-sign for release.
 codesign --force --deep --sign "$IDENTITY" --options runtime --timestamp \
     --entitlements platforms/macos/GoNhanh.entitlements.production "$APP"
 codesign --verify --deep --strict -R="$REQUIREMENT" "$APP" || fail "App would be refused as an update"
+
+echo "→ Notarizing (Apple usually takes a few minutes)"
+ditto -c -k --keepParent "$APP" "$WORK/$APP_NAME.zip"
+notarize "$WORK/$APP_NAME.zip"
+xcrun stapler staple -q "$APP" # lets the app open for the first time without internet
 
 echo "→ Packaging"
 STAGING="$WORK/dmg"
@@ -70,6 +96,13 @@ mkdir "$STAGING"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 hdiutil create -quiet -ov -srcfolder "$STAGING" -volname "$APP_NAME" -format UDZO "$DMG"
+codesign --sign "$IDENTITY" --timestamp "$DMG"
+notarize "$DMG"
+xcrun stapler staple -q "$DMG"
+
+# Same checks Gatekeeper makes on a Mac that downloads the release
+spctl --assess --type open --context context:primary-signature "$DMG" || fail "Gatekeeper rejects the DMG"
+spctl --assess --type execute "$APP" || fail "Gatekeeper rejects the app"
 
 echo "→ Releasing"
 PREVIOUS=$(git describe --tags --abbrev=0 --exclude '*-*' HEAD)
