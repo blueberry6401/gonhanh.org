@@ -14,11 +14,9 @@ Bạn có thể cung cấp thêm:
 2. [question_2]
 
 **Bật debug log:**
-```bash
-touch /tmp/gonhanh_debug.log && tail -f /tmp/gonhanh_debug.log
-```
+Vào Cài đặt, bật "Hiển thị cài đặt nâng cao", rồi bật "Debug Log" ở trang Nâng cao.
 
-Gõ lại để tái hiện lỗi, sau đó gửi log giúp mình nhé!
+Chỉ gõ lại đoạn bị lỗi, bấm "Copy" ở khung log rồi gửi giúp mình nhé! (Log chứa mọi phím bạn gõ khi đang bật.)
 ```
 
 ## Placeholders
@@ -37,9 +35,7 @@ Bạn có thể cung cấp thêm:
 2. Lỗi xảy ra ở app nào (Chrome, VS Code, ...)?
 
 **Bật debug log:**
-```bash
-touch /tmp/gonhanh_debug.log && tail -f /tmp/gonhanh_debug.log
-```
+Vào Cài đặt, bật "Hiển thị cài đặt nâng cao", rồi bật "Debug Log" ở trang Nâng cao.
 
-Gõ lại để tái hiện lỗi, sau đó gửi log giúp mình nhé!
+Chỉ gõ lại đoạn bị lỗi, bấm "Copy" ở khung log rồi gửi giúp mình nhé! (Log chứa mọi phím bạn gõ khi đang bật.)
 ```

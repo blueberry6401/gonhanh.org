@@ -557,9 +557,10 @@ class MenuBarController: NSObject, NSWindowDelegate {
 
         // Restart app to reclaim memory if enabled
         // Use deferred restart: if app is quitting, applicationWillTerminate
-        // will cancel this before it runs
+        // will cancel this before it runs. Not while logging: a restart turns the debug log off.
         guard AppState.shared.advancedMode,
-              AppState.shared.restartOnClose else { return }
+              AppState.shared.restartOnClose,
+              !Log.isEnabled else { return }
         let path = Bundle.main.bundleURL.path
         let work = DispatchWorkItem { [weak self] in
             guard self?.pendingRestart?.isCancelled == false else { return }

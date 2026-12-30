@@ -11,11 +11,8 @@ struct LogToggleButton: View {
             .toggleStyle(.switch)
             .labelsHidden()
             .onChange(of: isEnabled) { newValue in
-                if newValue {
-                    FileManager.default.createFile(atPath: "/tmp/gonhanh_debug.log", contents: nil)
-                } else {
-                    try? FileManager.default.removeItem(atPath: "/tmp/gonhanh_debug.log")
-                }
+                Log.setEnabled(newValue)
+                isEnabled = Log.isEnabled // stays off if the file can't be created
             }
     }
 }
@@ -136,7 +133,7 @@ struct LogViewerSection: View {
     }
 
     private func clearLog() {
-        try? "".write(toFile: "/tmp/gonhanh_debug.log", atomically: true, encoding: .utf8)
+        Log.clear()
         logLines = []
         lastFileSize = 0
     }
@@ -152,7 +149,7 @@ struct LogViewerSection: View {
     }
 
     private func loadLog() {
-        let path = "/tmp/gonhanh_debug.log"
+        let path = Log.file.path
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let size = attrs?[.size] as? UInt64 ?? 0
 

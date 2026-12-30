@@ -124,14 +124,9 @@ extension MyClass: SomeProtocol { }
 ### Accessibility & Permissions
 - **Accessibility Permission**: Required for CGEventTap (keyboard hook)
 - **User Prompt**: Show alert if permission denied on first run
-- **Debug Mode**: Check `/tmp/gonhanh_debug.log` for detailed logs
-  ```swift
-  func debugLog(_ message: String) {
-      let logPath = "/tmp/gonhanh_debug.log"
-      guard FileManager.default.fileExists(atPath: logPath) else { return }
-      // ... write to file
-  }
-  ```
+- **Debug Mode**: Turn on "Debug Log" in Advanced Settings, then check `~/Library/Logs/GoNhanh/debug.log`.
+  The log holds real keystrokes, so only that switch may enable it (never the presence of a file), the file is
+  `0600`, and it is deleted when logging is turned off or the app quits. Write to it with `Log.info(...)`.
 
 ### Error Handling
 - **Assertions**: Use for debug-only checks

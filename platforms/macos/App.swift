@@ -29,6 +29,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar?.cancelPendingRestart()
         KeyboardHookManager.shared.stop()
         InputSourceObserver.shared.stop()
+        Log.setEnabled(false)
     }
 
     private func registerDefaultSettings() {

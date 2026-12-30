@@ -24,29 +24,42 @@ func axSystemWideBounded() -> AXUIElement {
 
 // MARK: - Debug Logging
 
-/// Debug logging - only active when /tmp/gonhanh_debug.log exists
-/// Enable: touch /tmp/gonhanh_debug.log | Disable: rm /tmp/gonhanh_debug.log
-/// PERFORMANCE: isEnabled cached, @autoclosure defers string formatting until needed
-private enum Log {
-    private static let logPath = "/tmp/gonhanh_debug.log"
-    private static var _enabled: Bool?
+/// Debug logging. Records what the user types, so only the switch in Advanced Settings turns it on
+/// (never a file another program could create), it is off at every launch, and only the user can read the file.
+/// PERFORMANCE: @autoclosure defers string formatting until needed
+enum Log {
+    static var file = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Logs/GoNhanh/debug.log")
+    private(set) static var isEnabled = false
     private static var perfTimer: Timer?
     private static var keystrokeCount: UInt64 = 0
 
-    static var isEnabled: Bool {
-        if let cached = _enabled {
-            return cached
+    /// Turning on starts an empty log; turning off deletes it.
+    static func setEnabled(_ enabled: Bool) {
+        guard enabled != isEnabled else { return }
+        try? FileManager.default.removeItem(at: file)
+        if enabled {
+            try? FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            isEnabled = FileManager.default.createFile(
+                atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]
+            )
+            if isEnabled { startPerfLogging() }
+        } else {
+            isEnabled = false
+            perfTimer?.invalidate()
+            perfTimer = nil
         }
-        _enabled = FileManager.default.fileExists(atPath: logPath)
-        if _enabled == true {
-            startPerfLogging()
-        }
-        return _enabled!
     }
 
-    /// Call to refresh enabled state (e.g., on app activation)
-    static func refresh() {
-        _enabled = nil
+    /// Empty the log in place, which keeps its permissions
+    static func clear() {
+        guard let handle = FileHandle(forWritingAtPath: file.path) else { return }
+        handle.truncateFile(atOffset: 0)
+        handle.closeFile()
     }
 
     /// Increment keystroke counter (for perf stats)
@@ -55,7 +68,7 @@ private enum Log {
     }
 
     private static func write(_ msg: @autoclosure () -> String) {
-        guard isEnabled, let handle = FileHandle(forWritingAtPath: logPath) else { return }
+        guard isEnabled, let handle = FileHandle(forWritingAtPath: file.path) else { return }
         let now = CFAbsoluteTimeGetCurrent()
         let secs = Int(now) % 86400
         let ms = Int((now - floor(now)) * 1000)
@@ -2768,7 +2781,6 @@ class PerAppModeManager {
         spotlightChecked = false
         currentBundleId = bundleId
 
-        Log.refresh() // Re-check debug log file existence on app switch
         RustBridge.clearBuffer()
         clearDetectionCache() // Clear injection method cache on app switch
 
