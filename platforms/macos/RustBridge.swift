@@ -2390,6 +2390,7 @@ final class SkydiveInput {
     private var pid: pid_t = 0 // guarded by lock
     private var element: AXUIElement? // guarded by lock
     private var dirty = false // guarded by lock
+    private var lastScan: CFAbsoluteTime = 0 // guarded by lock
 
     private var observer: AXObserver?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -2423,12 +2424,6 @@ final class SkydiveInput {
             SkydiveInput.shared.handle(notification as String, element: element)
         }
         guard AXObserverCreate(newPid, callback, &obs) == .success, let obs else { return }
-        let appEl = AXUIElementCreateApplication(newPid)
-        for n in [kAXWindowCreatedNotification, kAXUIElementDestroyedNotification,
-                  kAXFocusedUIElementChangedNotification, kAXValueChangedNotification]
-        {
-            AXObserverAddNotification(obs, appEl, n as CFString, nil)
-        }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         observer = obs
         lock.lock()
@@ -2436,7 +2431,35 @@ final class SkydiveInput {
         element = nil
         dirty = true
         lock.unlock()
-        Log.info("skydive: observing pid=\(newPid)")
+        register(obs, pid: newPid, attempt: 1)
+    }
+
+    /// Main thread. macOS announces Skydive's launch a second or two before Skydive can answer AX
+    /// requests, so registering right away fails. Retry until it answers (up to 20s).
+    private func register(_ obs: AXObserver, pid newPid: pid_t, attempt: Int) {
+        guard observer === obs else { return } // Skydive quit or was relaunched meanwhile
+        let appEl = AXUIElementCreateApplication(newPid)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        let results = [kAXWindowCreatedNotification, kAXUIElementDestroyedNotification,
+                       kAXFocusedUIElementChangedNotification, kAXValueChangedNotification]
+            .map { AXObserverAddNotification(obs, appEl, $0 as CFString, nil) }
+        Log.info("skydive: observing pid=\(newPid) attempt=\(attempt) results=\(results.map(\.rawValue))")
+
+        if Self.shouldRetryRegistration(results) {
+            guard attempt < 40 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.register(obs, pid: newPid, attempt: attempt + 1)
+            }
+        } else if attempt > 1 {
+            // Windows opened before registration succeeded were never announced
+            lock.lock()
+            dirty = true
+            lock.unlock()
+        }
+    }
+
+    static func shouldRetryRegistration(_ results: [AXError]) -> Bool {
+        results.contains { ![.success, .notificationAlreadyRegistered, .notificationUnsupported].contains($0) }
     }
 
     private func detach() {
@@ -2480,12 +2503,20 @@ final class SkydiveInput {
         lock.lock()
         defer { lock.unlock() }
         guard pid != 0, isCapturingKeys(pid: pid) else { return nil }
-        if dirty {
+        let now = CFAbsoluteTimeGetCurrent()
+        if Self.shouldScan(dirty: dirty, hasElement: element != nil, sinceLastScan: now - lastScan) {
             dirty = false
+            lastScan = now
             element = findTextArea(pid: pid)
             Log.info("skydive: chat bar \(element == nil ? "closed" : "open")")
         }
         return element
+    }
+
+    /// Skydive holds the keyboard, so a text area must exist: if the last scan missed it, look again
+    /// instead of waiting for a notification. Throttled because a scan walks Skydive's whole AX tree.
+    static func shouldScan(dirty: Bool, hasElement: Bool, sinceLastScan: CFAbsoluteTime) -> Bool {
+        dirty || (!hasElement && sinceLastScan > 0.2)
     }
 
     // MARK: Pending-key sync
