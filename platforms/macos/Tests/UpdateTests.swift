@@ -90,13 +90,23 @@ final class InstallScriptTests: XCTestCase {
         let installed = dir.appendingPathComponent("Installed.app")
         try makeApp(at: installed, marker: "current")
 
-        let script = dir.appendingPathComponent("install.sh")
-        try UpdateManager.installScript(dmgPath: dmg.path, appPath: installed.path, waitForPID: 999_999)
-            .write(to: script, atomically: true, encoding: .utf8)
-        try? run("/bin/bash", script.path)
+        try? run("/bin/bash", UpdateManager.installArguments(
+            dmgPath: dmg.path, appPath: installed.path, waitForPID: 999_999
+        ))
 
         let marker = installed.appendingPathComponent("Contents/Resources/marker")
         XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "current")
+    }
+
+    /// The DMG path is read back from UserDefaults, which other programs can edit
+    func testDoesNotRunCommandsHiddenInTheDownloadPath() throws {
+        let injected = dir.appendingPathComponent("injected")
+        for payload in ["$(touch '\(injected.path)')", "`touch '\(injected.path)'`", "\"; touch '\(injected.path)'; \""] {
+            try? run("/bin/bash", UpdateManager.installArguments(
+                dmgPath: "\(dir.path)/\(payload).dmg", appPath: "\(dir.path)/Missing.app", waitForPID: 999_999
+            ))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: injected.path), payload)
+        }
     }
 
     private func makeApp(at url: URL, marker: String) throws {
@@ -118,6 +128,10 @@ final class InstallScriptTests: XCTestCase {
     }
 
     private func run(_ tool: String, _ arguments: String...) throws {
+        try run(tool, arguments)
+    }
+
+    private func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments

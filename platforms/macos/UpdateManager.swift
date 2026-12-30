@@ -145,12 +145,12 @@ class UpdateManager: NSObject, ObservableObject {
 
     /// Shell script: wait for the app to quit → mount DMG silently → copy and verify app → swap → relaunch.
     /// Any failure leaves the installed app in place and reopens it.
-    static func installScript(dmgPath: String, appPath: String, waitForPID pid: Int32) -> String {
-        """
-        #!/bin/bash
-        DMG="\(dmgPath)"
-        DEST="\(appPath)"
-        while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
+    /// Paths are passed as arguments, never pasted into the script, so bash can't run commands hidden in them.
+    static func installArguments(dmgPath: String, appPath: String, waitForPID pid: Int32) -> [String] {
+        let script = """
+        DMG="$1"
+        DEST="$2"
+        while kill -0 "$3" 2>/dev/null; do sleep 0.2; done
         MOUNT=$(hdiutil attach "$DMG" -nobrowse -noverify -noautoopen 2>/dev/null | grep '/Volumes/' | awk -F'\t' '{print $NF}')
         if [ -z "$MOUNT" ]; then open "$DEST"; exit 1; fi
         APP="$MOUNT/GoNhanh.app"
@@ -168,6 +168,7 @@ class UpdateManager: NSObject, ObservableObject {
         rm -f "$DMG"
         open "$DEST"
         """
+        return ["-c", script, "gonhanh-update", dmgPath, appPath, String(pid)]
     }
 
     /// Mount DMG, copy .app to /Applications, relaunch
@@ -181,16 +182,6 @@ class UpdateManager: NSObject, ObservableObject {
             return
         }
 
-        let script = Self.installScript(
-            dmgPath: dmgPath.path,
-            appPath: Bundle.main.bundlePath,
-            waitForPID: ProcessInfo.processInfo.processIdentifier
-        )
-
-        let tmpScript = FileManager.default.temporaryDirectory.appendingPathComponent("gonhanh-update.sh")
-        try? script.write(to: tmpScript, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpScript.path)
-
         // Clear pending update state
         UserDefaults.standard.removeObject(forKey: dmgKey)
         UserDefaults.standard.removeObject(forKey: versionKey)
@@ -198,7 +189,11 @@ class UpdateManager: NSObject, ObservableObject {
         // Launch script in background and quit
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [tmpScript.path]
+        process.arguments = Self.installArguments(
+            dmgPath: dmgPath.path,
+            appPath: Bundle.main.bundlePath,
+            waitForPID: ProcessInfo.processInfo.processIdentifier
+        )
         try? process.run()
 
         NSApp.terminate(nil)
